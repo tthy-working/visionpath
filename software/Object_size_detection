@@ -1,0 +1,373 @@
+from dotenv import load_dotenv
+import cv2
+import time
+import os
+import base64
+import json
+import numpy as np
+import google.generativeai as genai
+import PIL.Image
+from collections import defaultdict, deque
+from ultralytics import FastSAM, YOLO
+load_dotenv()
+
+# ── Config ──────────────────────────────────────────────────────
+CONFIDENCE       = 0.5
+AVG_FRAMES       = 5
+INFER_EVERY_N    = 2
+MASK_SMOOTH      = 0.7
+PRINT_INTERVAL   = 2.0
+
+FRAME_W, FRAME_H = 640, 480
+FRAME_AREA       = FRAME_W * FRAME_H
+MIN_AREA_PCT     = 0.01
+MAX_AREA_PCT     = 0.40
+MAX_DISPLAY      = 5
+GEMINI_INTERVAL  = 4.0     # seconds between Gemini calls
+
+YOLO_ONNX_PATH   = "yolo-Weights/yolov8n-seg.onnx"
+YOLO_PT_PATH     = "yolo-Weights/yolov8n-seg.pt"
+
+YOLO_CLASS_NAMES = [
+    "person", "bicycle", "car", "motorbike", "aeroplane", "bus", "train",
+    "truck", "boat", "traffic light", "fire hydrant", "stop sign",
+    "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep",
+    "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella",
+    "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard",
+    "sports ball", "kite", "baseball bat", "baseball glove", "skateboard",
+    "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork",
+    "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair",
+    "sofa", "pottedplant", "bed", "diningtable", "toilet", "tvmonitor",
+    "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave",
+    "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase",
+    "scissors", "teddy bear", "hair drier", "toothbrush"
+]
+
+MIN_AREA = int(FRAME_AREA * MIN_AREA_PCT)
+MAX_AREA = int(FRAME_AREA * MAX_AREA_PCT)
+
+# ── Gemini setup ─────────────────────────────────────────────────
+# Get your free API key at aistudio.google.com
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "YOUR_GEMINI_API_KEY_HERE")
+genai.configure(api_key=GEMINI_API_KEY)
+gemini = genai.GenerativeModel("gemini-1.5-flash")
+
+# ── Load models ──────────────────────────────────────────────────
+print("[INFO] Loading FastSAM...")
+sam_model = FastSAM("FastSAM-s.pt")
+
+print("[INFO] Loading yolov8n-seg ONNX...")
+if not os.path.exists(YOLO_ONNX_PATH):
+    print("[INFO] Exporting to ONNX (one-time)...")
+    YOLO(YOLO_PT_PATH).export(format="onnx", imgsz=640, simplify=True)
+yolo_model = YOLO(YOLO_ONNX_PATH, task="segment")
+
+# ── Camera ───────────────────────────────────────────────────────
+cap = cv2.VideoCapture(0)
+cap.set(3, FRAME_W)
+cap.set(4, FRAME_H)
+if not cap.isOpened():
+    print("[ERROR] Cannot open camera.")
+    exit()
+
+# ── Helpers ──────────────────────────────────────────────────────
+class RunningAvg:
+    def __init__(self, maxlen):
+        self.q = deque(maxlen=maxlen)
+        self.total = 0
+
+    def add(self, val):
+        if len(self.q) == self.q.maxlen:
+            self.total -= self.q[0]
+        self.q.append(val)
+        self.total += val
+
+    @property
+    def avg(self):
+        return int(self.total / len(self.q)) if self.q else 0
+
+
+def iou(a, b):
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1 = max(ax1, bx1); iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2); iy2 = min(ay2, by2)
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    union = (ax2-ax1)*(ay2-ay1) + (bx2-bx1)*(by2-by1) - inter
+    return inter / union if union > 0 else 0
+
+
+def ask_gemini(frame, unknown_boxes):
+    """
+    Send frame + unknown bounding boxes to Gemini Flash.
+    Returns dict { box_index: { label, size_estimate } }
+    """
+    pil_img = PIL.Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+    box_descriptions = "\n".join([
+        f"  Box {i}: x1={b[0]} y1={b[1]} x2={b[2]} y2={b[3]}"
+        for i, b in enumerate(unknown_boxes)
+    ])
+
+    prompt = (
+        f"You are the vision system for a wearable headband camera worn by a visually impaired person indoors.\n"
+        f"The camera is mounted on the person head, pointing forward.\n\n"
+        f"There are {len(unknown_boxes)} unidentified objects in the image at these bounding boxes:\n"
+        f"{box_descriptions}\n\n"
+        f"The full image is {FRAME_W}x{FRAME_H} pixels.\n\n"
+        f"Your job is to identify WHAT each object is and estimate HOW BIG it is in real life.\n\n"
+        f"Common indoor objects you may see:\n"
+        f"doors, glass doors, steps, stairs, pillars, poles, fire extinguishers, wet floor signs,\n"
+        f"handrails, trash cans, cables on floor, glass walls, counters, reception desks,\n"
+        f"vending machines, elevators, escalators, exit signs, restroom signs, warning signs,\n"
+        f"directional signs, elevator signs, stair signs, no entry signs, and all kinds of signs.\n\n"
+        f"Reply ONLY with a valid JSON array. No explanation, no markdown, no extra text:\n"
+        f"[\n"
+        f"  {{\n"
+        f"    \"box\": 0,\n"
+        f"    \"label\": \"fire extinguisher\",\n"
+        f"    \"size_estimate\": \"small, about 0.5m tall\"\n"
+        f"  }}\n"
+        f"]\n\n"
+        f"Rules:\n"
+        f"- label: be specific, 1-4 words (e.g. glass door not just door)\n"
+        f"- size_estimate: real world size guess based on object type and how it appears in frame\n"
+        f"- If you cannot identify something, use unidentified object as label\n"
+        f"- Never skip a box, always include all {len(unknown_boxes)} boxes"
+    )
+
+    try:
+        response = gemini.generate_content([pil_img, prompt])
+        raw = response.text.strip()
+        raw = raw.replace("```json", "").replace("```", "").strip()
+        data = json.loads(raw)
+        return {item["box"]: item for item in data}
+    except Exception as e:
+        print(f"[Gemini error] {e}")
+        return {}
+
+
+def draw_panel(img, objects):
+    panel_x = FRAME_W - 210
+    panel_h = 36 + len(objects) * 56 + 10
+    overlay = img.copy()
+    cv2.rectangle(overlay, (panel_x - 10, 0), (FRAME_W, panel_h), (20, 20, 20), -1)
+    cv2.addWeighted(overlay, 0.78, img, 0.22, 0, img)
+    cv2.putText(img, "DETECTED OBJECTS", (panel_x - 5, 24),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 180, 180), 1)
+
+    for i, obj in enumerate(objects):
+        yb = 48 + i * 56
+
+        # object label
+        cv2.putText(img, f"[{obj['id']}] {obj['label']}",
+                    (panel_x, yb),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 128), 2)
+
+        # pixel dimensions from detection
+        cv2.putText(img, f"  w:{obj['avg_w']}px  h:{obj['avg_h']}px",
+                    (panel_x, yb + 17),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1)
+
+        # real world size estimate from Gemini
+        if obj.get("size"):
+            cv2.putText(img, f"  {obj['size']}",
+                        (panel_x, yb + 33),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 200, 255), 1)
+
+
+# ── Per-object state ─────────────────────────────────────────────
+next_id      = 0
+prev_boxes   = {}
+track_w      = defaultdict(lambda: RunningAvg(AVG_FRAMES))
+track_h      = defaultdict(lambda: RunningAvg(AVG_FRAMES))
+track_mask   = {}
+track_meta   = {}
+track_box    = {}
+track_area   = {}
+last_print   = defaultdict(float)
+last_gemini  = 0.0
+
+frame_count  = 0
+prev_time    = time.time()
+
+while True:
+    success, img = cap.read()
+    if not success:
+        continue
+
+    frame_count += 1
+
+    if frame_count % INFER_EVERY_N == 0:
+        now = time.time()
+
+        # ── 1. yolov8n-seg — known objects, clean masks ─────────
+        yolo_detections = []
+        for r in yolo_model.track(img, stream=True, verbose=False, persist=True):
+            if r.masks is None or r.boxes.id is None:
+                continue
+            for mask, box in zip(r.masks.xy, r.boxes):
+                if float(box.conf[0]) < CONFIDENCE:
+                    continue
+                pts = np.array(mask, dtype=np.int32)
+                x, y, w, h = cv2.boundingRect(pts)
+                cls   = int(box.cls[0])
+                label = YOLO_CLASS_NAMES[cls] if cls < len(YOLO_CLASS_NAMES) else "unknown"
+                yolo_detections.append((x, y, x+w, y+h, pts, label, "yolo"))
+
+        # ── 2. FastSAM — unknown objects YOLO missed ────────────
+        sam_detections = []
+        for sr in sam_model(img, device="cpu", retina_masks=True,
+                            imgsz=640, conf=CONFIDENCE, iou=0.9, verbose=False):
+            if sr.masks is None:
+                continue
+            for mask in sr.masks.xy:
+                if len(mask) < 3:
+                    continue
+                pts  = np.array(mask, dtype=np.int32)
+                x, y, w, h = cv2.boundingRect(pts)
+                area = w * h
+                if area < MIN_AREA or area > MAX_AREA:
+                    continue
+                box = (x, y, x+w, y+h)
+                covered = any(iou(box, (d[0], d[1], d[2], d[3])) > 0.4
+                              for d in yolo_detections)
+                if covered:
+                    continue
+                sam_detections.append((x, y, x+w, y+h, pts, "unknown", "sam"))
+
+        all_detections = yolo_detections + sam_detections
+
+        # ── 3. Gemini — identify unknown objects ─────────────────
+        unknowns = [d for d in all_detections if d[5] == "unknown"]
+        gemini_results = {}
+        if unknowns and (now - last_gemini) >= GEMINI_INTERVAL:
+            print(f"[Gemini] Analyzing {len(unknowns)} unknown objects...")
+            gemini_results = ask_gemini(img, [(d[0],d[1],d[2],d[3]) for d in unknowns])
+            last_gemini = now
+
+        # ── 4. Match to track IDs ────────────────────────────────
+        current_ids = set()
+        matched_ids = {}
+        used_prev   = set()
+
+        for di, det in enumerate(all_detections):
+            x1, y1, x2, y2 = det[0], det[1], det[2], det[3]
+            best_id, best_iou = None, 0.3
+            for tid, pbox in prev_boxes.items():
+                if tid in used_prev:
+                    continue
+                score = iou((x1, y1, x2, y2), pbox)
+                if score > best_iou:
+                    best_iou, best_id = score, tid
+            if best_id is None:
+                best_id  = next_id
+                next_id += 1
+            matched_ids[di] = best_id
+            used_prev.add(best_id)
+            current_ids.add(best_id)
+
+        new_prev_boxes = {}
+        unknown_idx    = 0
+
+        for di, det in enumerate(all_detections):
+            x1, y1, x2, y2, pts, label, source = det
+            tid     = matched_ids[di]
+            pixel_w = x2 - x1
+            pixel_h = y2 - y1
+
+            track_w[tid].add(pixel_w)
+            track_h[tid].add(pixel_h)
+            track_box[tid]  = (x1, y1, x2, y2)
+            track_area[tid] = round((pixel_w * pixel_h) / FRAME_AREA * 100, 1)
+            new_prev_boxes[tid] = (x1, y1, x2, y2)
+
+            if source == "sam":
+                gr = gemini_results.get(unknown_idx, {})
+                track_meta[tid] = {
+                    "label":  gr.get("label", track_meta.get(tid, {}).get("label", "unknown")),
+                    "size":   gr.get("size_estimate", track_meta.get(tid, {}).get("size", "")),
+                    "source": "gemini" if gr else "sam"
+                }
+                unknown_idx += 1
+            else:
+                track_meta[tid] = {
+                    "label":  label,
+                    "size":   "",
+                    "source": "yolo"
+                }
+
+            # smooth mask
+            new_pts = pts.astype(np.float32)
+            if tid in track_mask and len(track_mask[tid]) == len(new_pts):
+                track_mask[tid] = MASK_SMOOTH * track_mask[tid] + (1 - MASK_SMOOTH) * new_pts
+            else:
+                track_mask[tid] = new_pts
+
+            if now - last_print[tid] >= PRINT_INTERVAL:
+                meta = track_meta[tid]
+                print(f"[ID {tid}] {meta['label']} ({meta['source']}) | "
+                      f"w={track_w[tid].avg}px h={track_h[tid].avg}px | "
+                      f"size={meta.get('size', 'unknown')}")
+                last_print[tid] = now
+
+        prev_boxes = new_prev_boxes
+
+        gone = set(track_w.keys()) - current_ids
+        for tid in gone:
+            del track_w[tid], track_h[tid]
+            for d in [track_mask, track_meta, track_box, track_area]:
+                d.pop(tid, None)
+            last_print.pop(tid, None)
+
+    # ── Draw ─────────────────────────────────────────────────────
+    for tid, (x1, y1, x2, y2) in track_box.items():
+        color = (0, 255, 128)
+
+        if tid in track_mask:
+            pts = track_mask[tid].astype(np.int32)
+            overlay = img.copy()
+            cv2.fillPoly(overlay, [pts], color)
+            cv2.addWeighted(overlay, 0.2, img, 0.8, 0, img)
+            cv2.polylines(img, [pts], True, color, 2)
+        else:
+            cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        cv2.putText(img, str(tid), (cx - 6, cy + 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+    # panel
+    panel_objects = sorted([
+        {
+            "id":    tid,
+            "label": track_meta.get(tid, {}).get("label", "unknown"),
+            "size":  track_meta.get(tid, {}).get("size",  ""),
+            "avg_w": track_w[tid].avg,
+            "avg_h": track_h[tid].avg,
+            "area":  track_area.get(tid, 0)
+        }
+        for tid in track_box if tid in track_meta
+    ], key=lambda x: x["area"], reverse=True)[:MAX_DISPLAY]
+
+    if panel_objects:
+        draw_panel(img, panel_objects)
+
+    # HUD
+    fps = 1.0 / (time.time() - prev_time + 1e-9)
+    prev_time = time.time()
+    cv2.putText(img, f"FPS: {fps:.1f}", (8, 25),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+    cv2.putText(img, f"Objects: {len(track_box)}", (8, 48),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+    time_to_next = max(0, GEMINI_INTERVAL - (time.time() - last_gemini))
+    cv2.putText(img, f"Gemini scan: {time_to_next:.1f}s", (8, 68),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1)
+
+    cv2.imshow("Object Detection", img)
+    if cv2.waitKey(1) == ord("q"):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
