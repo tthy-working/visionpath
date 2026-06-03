@@ -11,6 +11,14 @@ from collections import defaultdict, deque
 from ultralytics import YOLO
 load_dotenv()
 
+# ── Bluetooth ────────────────────────────────────────────────────
+try:
+    from bluetooth_server import VisionPathBLE
+    _ble_enabled = True
+except ImportError:
+    _ble_enabled = False
+    print("[BLE] bless not installed — Bluetooth disabled. Run: pip install bless")
+
 # ── Config ──────────────────────────────────────────────────────
 CONFIDENCE       = 0.5
 AVG_FRAMES       = 5
@@ -67,6 +75,32 @@ else:
     yolo_model = YOLO(YOLO_ONNX_PATH, task="segment")
 
 print("[INFO] FastSAM removed — Gemini handles unknown objects directly.")
+
+# ── Bluetooth server ─────────────────────────────────────────────
+_session_active = True   # controlled by START/STOP from phone
+
+def _on_ble_command(cmd):
+    global _session_active
+    if cmd == "START":
+        _session_active = True
+        print("[BLE] Session started by phone")
+    elif cmd == "STOP":
+        _session_active = False
+        print("[BLE] Session stopped by phone")
+
+if _ble_enabled:
+    ble = VisionPathBLE(on_command=_on_ble_command)
+    ble.start()
+    print("[BLE] VisionPath advertising over Bluetooth — waiting for phone…")
+else:
+    ble = None
+
+def _pos(x1, x2, cy):
+    cx = (x1 + x2) // 2
+    if cx < FRAME_W * 0.33:   return "left"
+    if cx > FRAME_W * 0.66:   return "right"
+    if cy > FRAME_H * 0.70:   return "close"
+    return "ahead"
 
 # ── Camera ───────────────────────────────────────────────────────
 cap = cv2.VideoCapture(0)
@@ -383,9 +417,27 @@ while True:
         if panel_objects:
             draw_panel(img, panel_objects)
 
-    # HUD
+    # ── Send to phone via Bluetooth ──────────────────────────────
     fps = 1.0 / (time.time() - prev_time + 1e-9)
     prev_time = time.time()
+
+    if ble is not None and _session_active:
+        ble_objs = []
+        for tid in sorted(track_box, key=lambda t: track_area.get(t, 0), reverse=True)[:5]:
+            if tid not in track_meta or tid not in track_box:
+                continue
+            x1, y1, x2, y2 = track_box[tid]
+            meta = track_meta[tid]
+            ble_objs.append({
+                "id":    tid,
+                "label": meta["label"],
+                "conf":  0.85 if meta["source"] == "gemini" else 0.75,
+                "src":   "g" if meta["source"] == "gemini" else "y",
+                "pos":   _pos(x1, x2, (y1 + y2) // 2),
+            })
+        ble.send_frame(ble_objs, fps)
+
+    # HUD
     cv2.putText(img, f"FPS: {fps:.1f}", (8, 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
     cv2.putText(img, f"Objects: {len(track_box)}", (8, 48),
